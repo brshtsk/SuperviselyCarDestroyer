@@ -1,8 +1,8 @@
 {
-  "name": "Car Destroyer (Smoke Test)",
+  "name": "Car Destroyer",
   "type": "app",
-  "version": "0.0.1",
-  "description": "Smoke-test UI for a future car parts damage synthesizer.",
+  "version": "0.1.0",
+  "description": "Generates synthetic damage on car parts and uploads results to a target dataset.",
   "categories": [
     "images",
     "annotation",
@@ -16,4 +16,3 @@
   "headless": false,
   "docker_image": "supervisely/base-py-sdk:6.73.424"
 }
-

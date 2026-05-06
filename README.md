@@ -1,29 +1,38 @@
-# Supervisely app: car destroyer (smoke test)
+# Supervisely app: car destroyer
 
-This is a smoke-test Supervisely app with UI only. Buttons do not run any backend logic yet.
+[![Project](https://img.shields.io/badge/Project-AutoInspect-black?logo=github)](https://github.com/DedovInside/AutoInspect/tree/ml/ml)
 
-## Purpose
+![logo-ml.png](https://raw.githubusercontent.com/brshtsk/SuperviselyPartsTags/main/img/logo-ml.png)
 
-The app will eventually generate synthetic damage on car parts and upload results into a target dataset.
-For now, it only verifies that the app can be uploaded and opened in Supervisely.
+Приложение генерирует синтетические повреждения на деталях авто без внешних фото и сохраняет новые изображения в целевой датасет.
 
-## UI fields (placeholders)
+## Как генерируются повреждения
 
-- `Source dataset ID`
-- `Target dataset ID`
-- `n` (results per image)
-- `Damage count` (number of parts to affect)
-- `Allow mask compression`
-- `Allow mask unchanged`
-- `Random seed`
+- внутри маски детали затемняется текстура (имитация потёртости);
+- добавляются короткие линии-царапины и эллипсы-вмятины;
+- оверлей маскируется, чтобы повреждение не выходило за пределы детали;
+- при включённой опции маска детали может быть сжата.
 
-## Run locally (optional)
+## Что делает
+
+- берет `Source dataset ID` и `Target dataset ID` из одного проекта;
+- создает `n` вариантов на каждое изображение;
+- выбирает случайное число деталей в диапазоне `Damage count min/max`;
+- позволяет ограничить классы через `Class filter`;
+- накладывает процедурные повреждения (царапины + вмятины);
+- умеет сжимать маску детали или оставлять маску без изменений.
+
+## Запуск
 
 ```bash
 python -m uvicorn src.app:server --host 0.0.0.0 --port 8000
 ```
 
-## Notes
+## Демо-скриншоты
 
-- Buttons are intentionally non-functional in this smoke-test build.
+ToDo
 
+## Заметки
+
+- Это MVP без внешних фото повреждений.
+- Источник и приемник должны быть в одном проекте Supervisely.
