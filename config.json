@@ -1,0 +1,19 @@
+{
+  "name": "Car Destroyer (Smoke Test)",
+  "type": "app",
+  "version": "0.0.1",
+  "description": "Smoke-test UI for a future car parts damage synthesizer.",
+  "categories": [
+    "images",
+    "annotation",
+    "automation"
+  ],
+  "entrypoint": "python -m uvicorn src.app:server --host 0.0.0.0 --port 8000",
+  "port": 8000,
+  "task_location": "application_sessions",
+  "icon": "https://raw.githubusercontent.com/brshtsk/SuperviselyPartsTags/main/img/logo-ml.png",
+  "icon_cover": true,
+  "headless": false,
+  "docker_image": "supervisely/base-py-sdk:6.73.424"
+}
+
