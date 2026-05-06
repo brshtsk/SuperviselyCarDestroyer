@@ -22,6 +22,7 @@ n_results_input = InputNumber(min=1, max=20, step=1, value=3)
 damage_count_min_input = InputNumber(min=1, max=5, step=1, value=1)
 damage_count_max_input = InputNumber(min=1, max=5, step=1, value=2)
 class_filter_input = Input(value="", placeholder="e.g. hood, front-door, mirror")
+image_ids_input = Input(value="", placeholder="e.g. 123, 456, 789")
 
 allow_mask_compress = Checkbox(content="Allow mask compression", checked=True)
 allow_mask_unchanged = Checkbox(content="Allow mask unchanged", checked=True)
@@ -56,6 +57,7 @@ controls = Card(
             Field(content=damage_count_min_input, title="Damage count min"),
             Field(content=damage_count_max_input, title="Damage count max"),
             Field(content=class_filter_input, title="Class filter (comma-separated)"),
+            Field(content=image_ids_input, title="Image IDs (optional)"),
             Field(content=max_images_input, title="Max images (0 = all)"),
             Field(content=allow_mask_compress, title="Allow mask compression"),
             Field(content=allow_mask_unchanged, title="Allow mask unchanged"),
@@ -80,6 +82,18 @@ def _parse_positive_int(value: Any, field_name: str) -> int:
     if parsed < 1:
         raise ValueError(f"{field_name} must be >= 1")
     return parsed
+
+
+def _parse_image_ids(value: Any) -> List[int]:
+    raw = str(value).replace("\n", " ").replace(",", " ")
+    parts = [chunk.strip() for chunk in raw.split() if chunk.strip()]
+    ids: List[int] = []
+    for part in parts:
+        parsed = int(part)
+        if parsed < 1:
+            raise ValueError("Image IDs must be >= 1")
+        ids.append(parsed)
+    return ids
 
 
 def _format_duration(seconds: float) -> str:
@@ -143,6 +157,8 @@ def run_synthesis() -> None:
     prefer_adj = bool(prefer_adjacent.is_checked())
     class_filter_raw = str(class_filter_input.get_value()).strip()
     class_filter = [name.strip() for name in class_filter_raw.split(",") if name.strip()]
+    image_ids_raw = image_ids_input.get_value()
+    image_ids = _parse_image_ids(image_ids_raw) if str(image_ids_raw).strip() else []
 
     status_text.set("Running synthesis...", status="text")
     summary_text.set("", status="text")
@@ -181,6 +197,7 @@ def run_synthesis() -> None:
             allowed_classes=class_filter,
             enable_scratches=scratches_on,
             enable_dents=dents_on,
+            image_id_filter=image_ids,
             seed=seed,
             max_images=max_images,
             progress_cb=_on_progress,

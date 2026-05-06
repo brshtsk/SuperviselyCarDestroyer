@@ -162,6 +162,7 @@ def run_damage_synthesis(
     allowed_classes: Optional[Sequence[str]] = None,
     enable_scratches: bool = True,
     enable_dents: bool = True,
+    image_id_filter: Optional[Sequence[int]] = None,
     seed: Optional[int] = None,
     max_images: Optional[int] = None,
     progress_cb: Optional[Callable[[Dict[str, Any]], None]] = None,
@@ -178,6 +179,9 @@ def run_damage_synthesis(
 
     project_meta = sly.ProjectMeta.from_json(api.project.get_meta(source_dataset.project_id))
     images = api.image.get_list(source_dataset_id)
+    if image_id_filter:
+        allowed_ids = {int(img_id) for img_id in image_id_filter}
+        images = [info for info in images if info.id in allowed_ids]
     if max_images is not None and max_images > 0:
         images = images[: max_images]
 
