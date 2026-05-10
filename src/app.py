@@ -24,11 +24,16 @@ damage_count_max_input = InputNumber(min=1, max=5, step=1, value=2)
 class_filter_input = Input(value="", placeholder="e.g. hood, front-door, mirror")
 image_ids_input = Input(value="", placeholder="e.g. 123, 456, 789")
 
-allow_mask_compress = Checkbox(content="Allow mask compression", checked=True)
+allow_mask_compress = Checkbox(content="Allow mask compression (legacy, off by default)", checked=False)
 allow_mask_unchanged = Checkbox(content="Allow mask unchanged", checked=True)
 prefer_adjacent = Checkbox(content="Prefer adjacent parts", checked=True)
 enable_scratches = Checkbox(content="Enable scratches", checked=True)
 enable_dents = Checkbox(content="Enable dents", checked=True)
+damage_intensity_input = Input(value="medium", placeholder="light or medium")
+scratch_probability_input = InputNumber(min=0, max=1, step=0.05, value=0.75)
+dent_probability_input = InputNumber(min=0, max=1, step=0.05, value=0.45)
+multi_part_probability_input = InputNumber(min=0, max=1, step=0.05, value=0.30)
+max_damaged_parts_input = InputNumber(min=1, max=3, step=1, value=3)
 
 max_images_input = InputNumber(min=0, max=10000, step=1, value=0)
 seed_input = Input(value="", placeholder="optional")
@@ -64,6 +69,11 @@ controls = Card(
             Field(content=prefer_adjacent, title="Prefer adjacent parts"),
             Field(content=enable_scratches, title="Enable scratches"),
             Field(content=enable_dents, title="Enable dents"),
+            Field(content=damage_intensity_input, title="Damage intensity"),
+            Field(content=scratch_probability_input, title="Scratch probability"),
+            Field(content=dent_probability_input, title="Dent probability"),
+            Field(content=multi_part_probability_input, title="Multi-part probability"),
+            Field(content=max_damaged_parts_input, title="Max damaged parts per event"),
             Field(content=seed_input, title="Random seed"),
             run_button,
         ]
@@ -145,6 +155,11 @@ def run_synthesis() -> None:
     allow_unchanged = bool(allow_mask_unchanged.is_checked())
     scratches_on = bool(enable_scratches.is_checked())
     dents_on = bool(enable_dents.is_checked())
+    damage_intensity = str(damage_intensity_input.get_value()).strip().lower()
+    scratch_probability = float(scratch_probability_input.get_value())
+    dent_probability = float(dent_probability_input.get_value())
+    multi_part_probability = float(multi_part_probability_input.get_value())
+    max_damaged_parts = int(max_damaged_parts_input.get_value())
     if not allow_compress and not allow_unchanged:
         status_text.set("Error: enable at least one mask mode", status="error")
         return
@@ -153,6 +168,9 @@ def run_synthesis() -> None:
         return
     if damage_min < 1 or damage_max < 1 or damage_min > damage_max:
         status_text.set("Error: invalid damage count range", status="error")
+        return
+    if damage_intensity not in {"light", "medium"}:
+        status_text.set("Error: damage intensity must be light or medium", status="error")
         return
     prefer_adj = bool(prefer_adjacent.is_checked())
     class_filter_raw = str(class_filter_input.get_value()).strip()
@@ -197,6 +215,11 @@ def run_synthesis() -> None:
             allowed_classes=class_filter,
             enable_scratches=scratches_on,
             enable_dents=dents_on,
+            damage_intensity=damage_intensity,
+            scratch_probability=scratch_probability,
+            dent_probability=dent_probability,
+            multi_part_probability=multi_part_probability,
+            max_damaged_parts_per_event=max_damaged_parts,
             image_id_filter=image_ids,
             seed=seed,
             max_images=max_images,
