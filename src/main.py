@@ -13,6 +13,12 @@ import supervisely as sly
 GENERATOR_VERSION = "simple_v2"
 OVERLAY_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "assets", "damage_overlays"))
 OVERLAY_CATEGORIES = ("scratches", "scuffs", "glass_cracks", "lamp_broken", "dents")
+MAX_RESULT_RETRIES = 12
+
+GLASS_PARTS = {"windshield", "front-window", "back-window"}
+LAMP_PARTS = {"headlight", "tail-light", "fog-light", "reflector", "side-marker"}
+WHEEL_PARTS = {"wheel", "wheel-rim", "wheel-cap", "wheel-bolts", "valve"}
+TRIM_PART_KEYWORDS = ("molding", "grille", "liner", "wiper", "badge", "emblem", "license-plate")
 
 
 def _parse_seed(seed_value: Optional[str]) -> Optional[int]:
@@ -90,6 +96,56 @@ def _union_masks(masks: Sequence[np.ndarray], size: Tuple[int, int]) -> np.ndarr
 
 def _label_mask(label: sly.Label, size: Tuple[int, int]) -> np.ndarray:
     return _mask_from_polygon(_polygon_points(label), size)
+
+
+def _part_kind(label: sly.Label) -> str:
+    name = label.obj_class.name.lower()
+    if name in GLASS_PARTS or "window" in name or "windshield" in name:
+        return "glass"
+    if name in LAMP_PARTS or "light" in name or "reflector" in name:
+        return "lamp"
+    if name in WHEEL_PARTS or "wheel" in name:
+        return "wheel"
+    if any(keyword in name for keyword in TRIM_PART_KEYWORDS):
+        return "trim"
+    return "body"
+
+
+def _masks_for_kinds(
+    labels: Sequence[sly.Label],
+    label_masks: Dict[int, np.ndarray],
+    size: Tuple[int, int],
+    kinds: Sequence[str],
+) -> np.ndarray:
+    selected = [label_masks[id(label)] for label in labels if _part_kind(label) in kinds]
+    return _union_masks(selected, size) if selected else _union_masks([], size)
+
+
+def _smart_damage_targets(
+    labels: Sequence[sly.Label],
+    label_masks: Dict[int, np.ndarray],
+    size: Tuple[int, int],
+) -> Dict[str, np.ndarray]:
+    all_mask = _union_masks([label_masks[id(label)] for label in labels], size)
+    glass_mask = _masks_for_kinds(labels, label_masks, size, ("glass",))
+    lamp_mask = _masks_for_kinds(labels, label_masks, size, ("lamp",))
+    body_mask = _masks_for_kinds(labels, label_masks, size, ("body", "trim", "wheel"))
+    return {"all": all_mask, "glass": glass_mask, "lamp": lamp_mask, "body": body_mask}
+
+
+def _allowed_overlay_categories(labels: Sequence[sly.Label]) -> List[str]:
+    kinds = {_part_kind(label) for label in labels}
+    if kinds == {"glass"}:
+        return ["glass_cracks", "scratches"]
+    if kinds == {"lamp"}:
+        return ["lamp_broken", "scratches", "scuffs"]
+
+    categories: List[str] = []
+    if kinds & {"body", "trim", "wheel"}:
+        categories.extend(["scratches", "scuffs", "dents"])
+    if kinds & {"glass", "lamp"}:
+        categories.append("scratches")
+    return list(dict.fromkeys(categories))
 
 
 def _neighbor_labels(
@@ -393,15 +449,16 @@ class PngOverlayRenderer:
     def __init__(self, root_dir: str = OVERLAY_ROOT) -> None:
         self.root_dir = root_dir
 
-    def _overlay_paths(self) -> List[str]:
-        paths: List[str] = []
-        for category in OVERLAY_CATEGORIES:
+    def _overlay_paths(self, categories: Optional[Sequence[str]] = None) -> List[Tuple[str, str]]:
+        paths: List[Tuple[str, str]] = []
+        selected_categories = categories if categories else OVERLAY_CATEGORIES
+        for category in selected_categories:
             folder = os.path.join(self.root_dir, category)
             if not os.path.isdir(folder):
                 continue
             for name in os.listdir(folder):
                 if name.lower().endswith(".png"):
-                    paths.append(os.path.join(folder, name))
+                    paths.append((category, os.path.join(folder, name)))
         return paths
 
     def render(
@@ -412,8 +469,9 @@ class PngOverlayRenderer:
         intensity: str,
         min_damage_area_ratio: float,
         max_damage_area_ratio: float,
+        categories: Optional[Sequence[str]] = None,
     ) -> Tuple[np.ndarray, np.ndarray, Optional[str]]:
-        paths = self._overlay_paths()
+        paths = self._overlay_paths(categories)
         if not paths:
             return image, np.zeros_like(target_mask), None
 
@@ -425,7 +483,7 @@ class PngOverlayRenderer:
         target_h = max(1, y1 - y0)
 
         for _ in range(8):
-            path = rng.choice(paths)
+            category, path = rng.choice(paths)
             rgba = cv2.imread(path, cv2.IMREAD_UNCHANGED)
             if rgba is None or rgba.ndim != 3 or rgba.shape[2] != 4:
                 continue
@@ -480,14 +538,15 @@ class PngOverlayRenderer:
                 continue
 
             full_rgb[py0:py1, px0:px1] = overlay_rgb[:crop_h, :crop_w]
-            return _blend_overlay(image, full_rgb, full_alpha), damage_mask, os.path.basename(path)
+            return _blend_overlay(image, full_rgb, full_alpha), damage_mask, category
 
         return image, np.zeros_like(target_mask), None
 
 
 def _apply_damage(
     image: np.ndarray,
-    mask: np.ndarray,
+    target_masks: Dict[str, np.ndarray],
+    target_labels: Sequence[sly.Label],
     rng: random.Random,
     enable_scratches: bool,
     enable_dents: bool,
@@ -502,8 +561,18 @@ def _apply_damage(
     damage_types: List[str] = []
     if not enable_scratches and not enable_dents:
         return image, damage_types
+    mask = target_masks["all"]
     if _mask_area(mask) <= 0:
         return image, damage_types
+
+    part_kinds = {_part_kind(label) for label in target_labels}
+    body_mask = target_masks["body"] if _mask_area(target_masks["body"]) > 0 else mask
+    glass_mask = target_masks["glass"]
+    lamp_mask = target_masks["lamp"]
+    scratch_mask = mask
+    dent_mask = body_mask if part_kinds & {"body", "trim", "wheel"} else lamp_mask
+    scuff_mask = body_mask if part_kinds & {"body", "trim", "wheel"} else lamp_mask
+    overlay_categories = _allowed_overlay_categories(target_labels)
 
     min_ratio, max_ratio = _ratio_limits(intensity, min_damage_area_ratio, max_damage_area_ratio)
     before_mean = float(cv2.cvtColor(image, cv2.COLOR_RGB2GRAY).mean())
@@ -520,22 +589,27 @@ def _apply_damage(
             do_dent = True
 
     if do_overlay:
+        overlay_mask = mask
+        if overlay_categories and set(overlay_categories).issubset({"glass_cracks", "scratches"}):
+            overlay_mask = glass_mask if _mask_area(glass_mask) > 0 else mask
+        elif overlay_categories and "lamp_broken" in overlay_categories and not (part_kinds & {"body", "trim", "wheel"}):
+            overlay_mask = lamp_mask if _mask_area(lamp_mask) > 0 else mask
         working, damage_mask, overlay_name = PngOverlayRenderer().render(
-            working, mask, rng, intensity, min_ratio, max_ratio
+            working, overlay_mask, rng, intensity, min_ratio, max_ratio, overlay_categories
         )
         if overlay_name and _mask_area(damage_mask) > 0:
-            damage_types.append("overlay")
+            damage_types.append(overlay_name)
 
-    if do_dent:
-        working, damage_mask = DentRenderer().render(working, mask, rng, intensity, min_ratio, max_ratio)
+    if do_dent and _mask_area(dent_mask) > 0:
+        working, damage_mask = DentRenderer().render(working, dent_mask, rng, intensity, min_ratio, max_ratio)
         if _mask_area(damage_mask) > 0:
             damage_types.append("dent")
-    if do_scuff:
-        working, damage_mask = ScuffRenderer().render(working, mask, rng, intensity, min_ratio, max_ratio)
+    if do_scuff and _mask_area(scuff_mask) > 0:
+        working, damage_mask = ScuffRenderer().render(working, scuff_mask, rng, intensity, min_ratio, max_ratio)
         if _mask_area(damage_mask) > 0:
             damage_types.append("scuff")
     if do_scratch:
-        working, damage_mask = ScratchRenderer().render(working, mask, rng, intensity, min_ratio, max_ratio)
+        working, damage_mask = ScratchRenderer().render(working, scratch_mask, rng, intensity, min_ratio, max_ratio)
         if _mask_area(damage_mask) > 0:
             damage_types.append("scratch")
 
@@ -543,6 +617,7 @@ def _apply_damage(
     if before_mean - after_mean > 4.0:
         return image, []
 
+    working[mask == 0] = image[mask == 0]
     return working, damage_types
 
 
@@ -727,52 +802,71 @@ def run_damage_synthesis(
                 base_image = np.array(Image.open(local_path).convert("RGB"), dtype=np.uint8)
                 image_size = (base_image.shape[1], base_image.shape[0])
 
+                label_masks = {id(label): _label_mask(label, image_size) for label in labels}
                 for result_idx in range(n_results):
                     working_image = base_image.copy()
                     new_labels = list(ann.labels)
-                    label_masks = {id(label): _label_mask(label, image_size) for label in labels}
-                    current_damage = rng.randint(damage_count_min, damage_count_max)
-                    current_damage = min(current_damage, len(labels))
                     generated_damage_types: List[str] = []
 
-                    for _ in range(current_damage):
-                        event_intensity = (
-                            "heavy"
-                            if damage_intensity == "heavy" or rng.random() < heavy_damage_probability
-                            else damage_intensity
-                        )
-                        event_multi_part_probability = multi_part_probability
-                        event_max_parts = max_damaged_parts_per_event
-                        if event_intensity == "heavy":
-                            event_multi_part_probability = max(event_multi_part_probability, 0.75)
-                            event_max_parts = max(event_max_parts, 3)
-                        targets = _select_damage_group(
-                            labels,
-                            label_masks,
-                            rng,
-                            event_multi_part_probability if prefer_adjacent else 0.0,
-                            event_max_parts,
-                        )
-                        union_mask = _union_masks([label_masks[id(target)] for target in targets], image_size)
-                        next_image, event_types = _apply_damage(
-                            working_image,
-                            union_mask,
-                            rng,
-                            enable_scratches=enable_scratches,
-                            enable_dents=enable_dents,
-                            intensity=event_intensity,
-                            scratch_probability=scratch_probability,
-                            dent_probability=dent_probability,
-                            use_png_overlays=use_png_overlays,
-                            overlay_probability=overlay_probability,
-                            min_damage_area_ratio=min_damage_area_ratio,
-                            max_damage_area_ratio=max_damage_area_ratio,
-                        )
-                        if event_types:
-                            working_image = next_image
-                            generated_damage_types.extend(event_types)
+                    for retry_idx in range(MAX_RESULT_RETRIES):
+                        candidate_image = base_image.copy()
+                        candidate_damage_types: List[str] = []
+                        current_damage = rng.randint(damage_count_min, damage_count_max)
+                        current_damage = min(current_damage, len(labels))
+
+                        for _ in range(current_damage):
+                            event_intensity = (
+                                "heavy"
+                                if damage_intensity == "heavy" or rng.random() < heavy_damage_probability
+                                else damage_intensity
+                            )
+                            event_multi_part_probability = multi_part_probability
+                            event_max_parts = max_damaged_parts_per_event
+                            if event_intensity == "heavy":
+                                event_multi_part_probability = max(event_multi_part_probability, 0.75)
+                                event_max_parts = max(event_max_parts, 3)
+                            targets = _select_damage_group(
+                                labels,
+                                label_masks,
+                                rng,
+                                event_multi_part_probability if prefer_adjacent else 0.0,
+                                event_max_parts,
+                            )
+                            target_masks = _smart_damage_targets(targets, label_masks, image_size)
+                            next_image, event_types = _apply_damage(
+                                candidate_image,
+                                target_masks,
+                                targets,
+                                rng,
+                                enable_scratches=enable_scratches,
+                                enable_dents=enable_dents,
+                                intensity=event_intensity,
+                                scratch_probability=scratch_probability,
+                                dent_probability=dent_probability,
+                                use_png_overlays=use_png_overlays,
+                                overlay_probability=overlay_probability,
+                                min_damage_area_ratio=min_damage_area_ratio,
+                                max_damage_area_ratio=max_damage_area_ratio,
+                            )
+                            if event_types:
+                                candidate_image = next_image
+                                candidate_damage_types.extend(event_types)
+
+                        if candidate_damage_types:
+                            working_image = candidate_image
+                            generated_damage_types = candidate_damage_types
+                            if retry_idx > 0:
+                                sly.logger.debug(
+                                    f"Damage synthesis succeeded after {retry_idx + 1} attempts "
+                                    f"for image id={image_info.id}, result={result_idx + 1}"
+                                )
+                            break
 
                     if not generated_damage_types:
+                        sly.logger.warning(
+                            f"Skipped output after {MAX_RESULT_RETRIES} damage attempts: "
+                            f"image id={image_info.id}, result={result_idx + 1}"
+                        )
                         stats["skipped_images"] += 1
                         continue
 
