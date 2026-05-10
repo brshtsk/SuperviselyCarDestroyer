@@ -350,6 +350,82 @@ class ScratchRenderer:
         return working, damage_mask
 
 
+class GlassCrackRenderer:
+    def render(
+        self,
+        image: np.ndarray,
+        target_mask: np.ndarray,
+        rng: random.Random,
+        intensity: str,
+        min_damage_area_ratio: float,
+        max_damage_area_ratio: float,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        local_mask = _local_ellipse_mask(
+            target_mask, rng, intensity, min(min_damage_area_ratio, 0.003), max_damage_area_ratio
+        )
+        if local_mask is None:
+            return image, np.zeros_like(target_mask)
+
+        bbox = _mask_bbox(local_mask)
+        if bbox is None:
+            return image, np.zeros_like(target_mask)
+        x0, y0, x1, y1 = bbox
+        w = max(1, x1 - x0)
+        h = max(1, y1 - y0)
+        center = _random_point_in_mask(local_mask, rng)
+        if center is None:
+            return image, np.zeros_like(target_mask)
+        cx, cy = center
+
+        alpha = np.zeros_like(target_mask, dtype=np.uint8)
+        shadow = np.zeros_like(target_mask, dtype=np.uint8)
+        branch_count = {"light": 3, "medium": 5, "heavy": 8}.get(intensity, 5)
+        max_len = max(w, h) * (0.35 if intensity == "light" else 0.55 if intensity == "medium" else 0.85)
+
+        for branch_idx in range(branch_count):
+            angle = rng.uniform(0.0, 2.0 * np.pi)
+            length = rng.uniform(max_len * 0.35, max_len)
+            steps = rng.randint(4, 8)
+            pts: List[List[int]] = []
+            for step in range(steps):
+                t = step / float(steps - 1)
+                jitter = rng.uniform(-0.09, 0.09) * length
+                bend = np.sin(t * np.pi) * jitter
+                x = cx + np.cos(angle) * length * t + np.cos(angle + np.pi / 2.0) * bend
+                y = cy + np.sin(angle) * length * t + np.sin(angle + np.pi / 2.0) * bend
+                pts.append([int(round(x)), int(round(y))])
+            points = np.array(pts, dtype=np.int32)
+            width = 1 if intensity != "heavy" or branch_idx % 3 else 2
+            cv2.polylines(shadow, [points + np.array([1, 1])], False, 55, width + 1, cv2.LINE_AA)
+            cv2.polylines(alpha, [points], False, 155 if intensity == "heavy" else 130, width, cv2.LINE_AA)
+
+            if intensity in {"medium", "heavy"} and rng.random() < 0.55:
+                sub_start = points[rng.randrange(max(1, len(points) // 2))]
+                sub_angle = angle + rng.choice([-1, 1]) * rng.uniform(0.45, 1.0)
+                sub_len = length * rng.uniform(0.18, 0.35)
+                sub_end = np.array(
+                    [
+                        int(round(sub_start[0] + np.cos(sub_angle) * sub_len)),
+                        int(round(sub_start[1] + np.sin(sub_angle) * sub_len)),
+                    ],
+                    dtype=np.int32,
+                )
+                cv2.line(alpha, tuple(sub_start), tuple(sub_end), 115, 1, cv2.LINE_AA)
+                cv2.line(shadow, tuple(sub_start + np.array([1, 1])), tuple(sub_end + np.array([1, 1])), 35, 2, cv2.LINE_AA)
+
+        alpha = cv2.GaussianBlur(alpha, (0, 0), 0.45)
+        shadow = cv2.GaussianBlur(shadow, (0, 0), 0.8)
+        alpha = cv2.bitwise_and(alpha, local_mask)
+        shadow = cv2.bitwise_and(shadow, local_mask)
+        damage_mask = np.where((alpha > 4) | (shadow > 4), 255, 0).astype(np.uint8)
+        if not _passes_damage_mask_quality(damage_mask, target_mask, min(min_damage_area_ratio, 0.001), max_damage_area_ratio):
+            return image, np.zeros_like(target_mask)
+
+        working = _blend_overlay(image, np.full_like(image, (25, 28, 30), dtype=np.uint8), shadow)
+        working = _blend_overlay(working, np.full_like(image, (232, 242, 246), dtype=np.uint8), alpha)
+        return working, damage_mask
+
+
 class DentRenderer:
     def render(
         self,
@@ -446,8 +522,8 @@ class ScuffRenderer:
 
 
 class PngOverlayRenderer:
-    def __init__(self, root_dir: str = OVERLAY_ROOT) -> None:
-        self.root_dir = root_dir
+    def __init__(self, root_dir: Optional[str] = None) -> None:
+        self.root_dir = root_dir or OVERLAY_ROOT
 
     def _overlay_paths(self, categories: Optional[Sequence[str]] = None) -> List[Tuple[str, str]]:
         paths: List[Tuple[str, str]] = []
@@ -534,7 +610,10 @@ class PngOverlayRenderer:
             full_alpha[py0:py1, px0:px1] = alpha_crop
             full_alpha = cv2.bitwise_and(full_alpha, target_mask)
             damage_mask = np.where(full_alpha > 4, 255, 0).astype(np.uint8)
-            if not _passes_damage_mask_quality(damage_mask, target_mask, min_damage_area_ratio, max_damage_area_ratio):
+            category_min_ratio = min_damage_area_ratio
+            if category in {"glass_cracks", "lamp_broken"}:
+                category_min_ratio = min(category_min_ratio, 0.0005)
+            if not _passes_damage_mask_quality(damage_mask, target_mask, category_min_ratio, max_damage_area_ratio):
                 continue
 
             full_rgb[py0:py1, px0:px1] = overlay_rgb[:crop_h, :crop_w]
@@ -582,20 +661,42 @@ def _apply_damage(
     do_dent = enable_dents and rng.random() < dent_probability
     do_scuff = intensity == "heavy" and rng.random() < 0.65
     do_overlay = use_png_overlays and rng.random() < overlay_probability
+    do_glass_overlay = use_png_overlays and _mask_area(glass_mask) > 0 and rng.random() < overlay_probability
+    do_lamp_overlay = use_png_overlays and _mask_area(lamp_mask) > 0 and rng.random() < overlay_probability
+    do_glass_crack = "glass" in part_kinds and enable_scratches and (
+        rng.random() < (0.45 if intensity == "light" else 0.70 if intensity == "medium" else 0.95)
+    )
     if not do_scratch and not do_dent:
         if enable_scratches and (not enable_dents or rng.random() < 0.5):
             do_scratch = True
         elif enable_dents:
             do_dent = True
 
+    if do_glass_overlay:
+        working, damage_mask, overlay_name = PngOverlayRenderer().render(
+            working, glass_mask, rng, intensity, min_ratio, max_ratio, ["glass_cracks"]
+        )
+        if overlay_name and _mask_area(damage_mask) > 0:
+            damage_types.append(overlay_name)
+
+    if do_lamp_overlay:
+        working, damage_mask, overlay_name = PngOverlayRenderer().render(
+            working, lamp_mask, rng, intensity, min_ratio, max_ratio, ["lamp_broken"]
+        )
+        if overlay_name and _mask_area(damage_mask) > 0:
+            damage_types.append(overlay_name)
+
     if do_overlay:
         overlay_mask = mask
+        general_categories = [cat for cat in overlay_categories if cat not in {"glass_cracks", "lamp_broken"}]
+        if not general_categories:
+            general_categories = ["scratches"]
         if overlay_categories and set(overlay_categories).issubset({"glass_cracks", "scratches"}):
             overlay_mask = glass_mask if _mask_area(glass_mask) > 0 else mask
         elif overlay_categories and "lamp_broken" in overlay_categories and not (part_kinds & {"body", "trim", "wheel"}):
             overlay_mask = lamp_mask if _mask_area(lamp_mask) > 0 else mask
         working, damage_mask, overlay_name = PngOverlayRenderer().render(
-            working, overlay_mask, rng, intensity, min_ratio, max_ratio, overlay_categories
+            working, overlay_mask, rng, intensity, min_ratio, max_ratio, general_categories
         )
         if overlay_name and _mask_area(damage_mask) > 0:
             damage_types.append(overlay_name)
@@ -604,6 +705,10 @@ def _apply_damage(
         working, damage_mask = DentRenderer().render(working, dent_mask, rng, intensity, min_ratio, max_ratio)
         if _mask_area(damage_mask) > 0:
             damage_types.append("dent")
+    if do_glass_crack and _mask_area(glass_mask) > 0:
+        working, damage_mask = GlassCrackRenderer().render(working, glass_mask, rng, intensity, min_ratio, max_ratio)
+        if _mask_area(damage_mask) > 0:
+            damage_types.append("glass_crack")
     if do_scuff and _mask_area(scuff_mask) > 0:
         working, damage_mask = ScuffRenderer().render(working, scuff_mask, rng, intensity, min_ratio, max_ratio)
         if _mask_area(damage_mask) > 0:
