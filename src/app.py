@@ -29,11 +29,16 @@ allow_mask_unchanged = Checkbox(content="Allow mask unchanged", checked=True)
 prefer_adjacent = Checkbox(content="Prefer adjacent parts", checked=True)
 enable_scratches = Checkbox(content="Enable scratches", checked=True)
 enable_dents = Checkbox(content="Enable dents", checked=True)
-damage_intensity_input = Input(value="medium", placeholder="light or medium")
+damage_intensity_input = Input(value="medium", placeholder="light, medium or heavy")
 scratch_probability_input = InputNumber(min=0, max=1, step=0.05, value=0.75)
 dent_probability_input = InputNumber(min=0, max=1, step=0.05, value=0.45)
 multi_part_probability_input = InputNumber(min=0, max=1, step=0.05, value=0.30)
 max_damaged_parts_input = InputNumber(min=1, max=3, step=1, value=3)
+use_png_overlays_input = Checkbox(content="Use PNG overlays", checked=False)
+overlay_probability_input = InputNumber(min=0, max=1, step=0.05, value=0.25)
+heavy_damage_probability_input = InputNumber(min=0, max=1, step=0.05, value=0.0)
+min_damage_area_ratio_input = InputNumber(min=0, max=1, step=0.01, value=0.002)
+max_damage_area_ratio_input = InputNumber(min=0, max=1, step=0.01, value=0.35)
 
 max_images_input = InputNumber(min=0, max=10000, step=1, value=0)
 seed_input = Input(value="", placeholder="optional")
@@ -73,7 +78,12 @@ controls = Card(
             Field(content=scratch_probability_input, title="Scratch probability"),
             Field(content=dent_probability_input, title="Dent probability"),
             Field(content=multi_part_probability_input, title="Multi-part probability"),
-            Field(content=max_damaged_parts_input, title="Max damaged parts per event"),
+            Field(content=max_damaged_parts_input, title="Max parts per damage"),
+            Field(content=use_png_overlays_input, title="Use PNG overlays"),
+            Field(content=overlay_probability_input, title="Overlay probability"),
+            Field(content=heavy_damage_probability_input, title="Heavy damage probability"),
+            Field(content=min_damage_area_ratio_input, title="Min damage area ratio"),
+            Field(content=max_damage_area_ratio_input, title="Max damage area ratio"),
             Field(content=seed_input, title="Random seed"),
             run_button,
         ]
@@ -160,6 +170,11 @@ def run_synthesis() -> None:
     dent_probability = float(dent_probability_input.get_value())
     multi_part_probability = float(multi_part_probability_input.get_value())
     max_damaged_parts = int(max_damaged_parts_input.get_value())
+    use_png_overlays = bool(use_png_overlays_input.is_checked())
+    overlay_probability = float(overlay_probability_input.get_value())
+    heavy_damage_probability = float(heavy_damage_probability_input.get_value())
+    min_damage_area_ratio = float(min_damage_area_ratio_input.get_value())
+    max_damage_area_ratio = float(max_damage_area_ratio_input.get_value())
     if not allow_compress and not allow_unchanged:
         status_text.set("Error: enable at least one mask mode", status="error")
         return
@@ -169,8 +184,11 @@ def run_synthesis() -> None:
     if damage_min < 1 or damage_max < 1 or damage_min > damage_max:
         status_text.set("Error: invalid damage count range", status="error")
         return
-    if damage_intensity not in {"light", "medium"}:
-        status_text.set("Error: damage intensity must be light or medium", status="error")
+    if damage_intensity not in {"light", "medium", "heavy"}:
+        status_text.set("Error: damage intensity must be light, medium or heavy", status="error")
+        return
+    if min_damage_area_ratio >= max_damage_area_ratio:
+        status_text.set("Error: min damage area ratio must be < max damage area ratio", status="error")
         return
     prefer_adj = bool(prefer_adjacent.is_checked())
     class_filter_raw = str(class_filter_input.get_value()).strip()
@@ -220,6 +238,11 @@ def run_synthesis() -> None:
             dent_probability=dent_probability,
             multi_part_probability=multi_part_probability,
             max_damaged_parts_per_event=max_damaged_parts,
+            use_png_overlays=use_png_overlays,
+            overlay_probability=overlay_probability,
+            heavy_damage_probability=heavy_damage_probability,
+            min_damage_area_ratio=min_damage_area_ratio,
+            max_damage_area_ratio=max_damage_area_ratio,
             image_id_filter=image_ids,
             seed=seed,
             max_images=max_images,

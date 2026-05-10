@@ -1,3 +1,4 @@
 supervisely
 numpy
+opencv-python
 Pillow

@@ -4,12 +4,15 @@ import tempfile
 import time
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
+import cv2
 import numpy as np
-from PIL import Image, ImageChops, ImageDraw, ImageFilter
+from PIL import Image
 import supervisely as sly
 
 
 GENERATOR_VERSION = "simple_v2"
+OVERLAY_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "assets", "damage_overlays"))
+OVERLAY_CATEGORIES = ("scratches", "scuffs", "glass_cracks", "lamp_broken", "dents")
 
 
 def _parse_seed(seed_value: Optional[str]) -> Optional[int]:
@@ -32,10 +35,12 @@ def _polygon_points(label: sly.Label) -> List[Tuple[float, float]]:
     return [(float(p.col), float(p.row)) for p in points]
 
 
-def _mask_from_polygon(points: Sequence[Tuple[float, float]], size: Tuple[int, int]) -> Image.Image:
-    mask = Image.new("L", size, 0)
-    draw = ImageDraw.Draw(mask)
-    draw.polygon(points, fill=255)
+def _mask_from_polygon(points: Sequence[Tuple[float, float]], size: Tuple[int, int]) -> np.ndarray:
+    width, height = size
+    mask = np.zeros((height, width), dtype=np.uint8)
+    pts = np.array([[int(round(x)), int(round(y))] for x, y in points], dtype=np.int32)
+    if len(pts) >= 3:
+        cv2.fillPoly(mask, [pts], 255)
     return mask
 
 
@@ -67,35 +72,37 @@ def _scale_polygon(
     return scaled
 
 
-def _mask_area(mask: Image.Image) -> int:
-    return int(np.count_nonzero(np.array(mask, dtype=np.uint8)))
+def _mask_area(mask: np.ndarray) -> int:
+    return int(np.count_nonzero(mask > 0))
 
 
-def _mask_intersects(a: Image.Image, b: Image.Image) -> bool:
-    return ImageChops.multiply(a, b).getbbox() is not None
+def _mask_intersects(a: np.ndarray, b: np.ndarray) -> bool:
+    return bool(np.any((a > 0) & (b > 0)))
 
 
-def _union_masks(masks: Sequence[Image.Image], size: Tuple[int, int]) -> Image.Image:
-    union = Image.new("L", size, 0)
+def _union_masks(masks: Sequence[np.ndarray], size: Tuple[int, int]) -> np.ndarray:
+    width, height = size
+    union = np.zeros((height, width), dtype=np.uint8)
     for mask in masks:
-        union = ImageChops.lighter(union, mask)
+        union = np.maximum(union, mask)
     return union
 
 
-def _label_mask(label: sly.Label, size: Tuple[int, int]) -> Image.Image:
+def _label_mask(label: sly.Label, size: Tuple[int, int]) -> np.ndarray:
     return _mask_from_polygon(_polygon_points(label), size)
 
 
 def _neighbor_labels(
     target: sly.Label,
     labels: Sequence[sly.Label],
-    label_masks: Dict[int, Image.Image],
+    label_masks: Dict[int, np.ndarray],
     dilate_px: int = 25,
 ) -> List[sly.Label]:
-    # A part is considered adjacent when a small dilation of the target touches it.
-    kernel = max(3, dilate_px | 1)
+    # A part is considered adjacent when a small OpenCV dilation of the target touches it.
+    kernel_size = max(3, dilate_px | 1)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kernel_size, kernel_size))
     target_mask = label_masks[id(target)]
-    dilated = target_mask.filter(ImageFilter.MaxFilter(kernel))
+    dilated = cv2.dilate(target_mask, kernel, iterations=1)
     return [
         label
         for label in labels
@@ -105,7 +112,7 @@ def _neighbor_labels(
 
 def _select_damage_group(
     labels: Sequence[sly.Label],
-    label_masks: Dict[int, Image.Image],
+    label_masks: Dict[int, np.ndarray],
     rng: random.Random,
     multi_part_probability: float,
     max_damaged_parts_per_event: int,
@@ -124,196 +131,415 @@ def _select_damage_group(
     return [target] + neighbors[:take_count]
 
 
-def _random_point_in_mask(mask_np: np.ndarray, rng: random.Random) -> Optional[Tuple[int, int]]:
-    ys, xs = np.nonzero(mask_np > 0)
+def _random_point_in_mask(mask: np.ndarray, rng: random.Random) -> Optional[Tuple[int, int]]:
+    ys, xs = np.nonzero(mask > 0)
     if len(xs) == 0:
         return None
     idx = rng.randrange(len(xs))
     return int(xs[idx]), int(ys[idx])
 
 
-def _local_ellipse_mask(mask: Image.Image, rng: random.Random, intensity: str) -> Optional[Image.Image]:
-    mask_np = np.array(mask, dtype=np.uint8)
-    area = int(np.count_nonzero(mask_np))
-    if area <= 0:
+def _mask_bbox(mask: np.ndarray) -> Optional[Tuple[int, int, int, int]]:
+    ys, xs = np.nonzero(mask > 0)
+    if len(xs) == 0:
+        return None
+    return int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1
+
+
+def _ratio_limits(intensity: str, min_damage_area_ratio: float, max_damage_area_ratio: float) -> Tuple[float, float]:
+    if intensity == "heavy":
+        return max(min_damage_area_ratio, 0.05), min(max_damage_area_ratio, 0.35)
+    return min_damage_area_ratio, max_damage_area_ratio
+
+
+def _local_ellipse_mask(
+    mask: np.ndarray,
+    rng: random.Random,
+    intensity: str,
+    min_damage_area_ratio: float,
+    max_damage_area_ratio: float,
+) -> Optional[np.ndarray]:
+    if _mask_area(mask) <= 0:
         return None
 
-    bbox = mask.getbbox()
+    bbox = _mask_bbox(mask)
     if bbox is None:
         return None
     x0, y0, x1, y1 = bbox
     part_w = max(1, x1 - x0)
     part_h = max(1, y1 - y0)
-    scale = 0.12 if intensity == "light" else 0.18
+    scale = {"light": 0.12, "medium": 0.18, "heavy": 0.32}.get(intensity, 0.18)
 
     for _ in range(24):
-        center = _random_point_in_mask(mask_np, rng)
+        center = _random_point_in_mask(mask, rng)
         if center is None:
             return None
         cx, cy = center
-        rx = max(5, int(rng.uniform(0.6, 1.1) * min(part_w, part_h) * scale))
-        ry = max(4, int(rx * rng.uniform(0.35, 0.75)))
-        angle = rng.uniform(0.0, np.pi)
+        rx = max(5, int(rng.uniform(0.7, 1.25) * min(part_w, part_h) * scale))
+        ry = max(4, int(rx * rng.uniform(0.35, 0.85)))
+        angle = rng.uniform(0.0, 180.0)
 
-        yy, xx = np.mgrid[0 : mask.size[1], 0 : mask.size[0]]
-        dx = xx - cx
-        dy = yy - cy
-        cos_a = np.cos(angle)
-        sin_a = np.sin(angle)
-        xr = dx * cos_a + dy * sin_a
-        yr = -dx * sin_a + dy * cos_a
-        local_np = ((xr / rx) ** 2 + (yr / ry) ** 2 <= 1.0).astype(np.uint8) * 255
-        local_np = np.minimum(local_np, mask_np)
-        local = Image.fromarray(local_np, "L")
-        if _passes_damage_mask_quality(local, mask):
+        local = np.zeros_like(mask, dtype=np.uint8)
+        cv2.ellipse(local, (cx, cy), (rx, ry), angle, 0, 360, 255, thickness=-1, lineType=cv2.LINE_AA)
+        local = cv2.bitwise_and(local, mask)
+        if _passes_damage_mask_quality(local, mask, min_damage_area_ratio, max_damage_area_ratio):
             return local
     return None
 
 
-def _passes_damage_mask_quality(damage_mask: Image.Image, union_mask: Image.Image) -> bool:
+def _passes_damage_mask_quality(
+    damage_mask: np.ndarray,
+    union_mask: np.ndarray,
+    min_damage_area_ratio: float,
+    max_damage_area_ratio: float,
+) -> bool:
     union_area = _mask_area(union_mask)
     damage_area = _mask_area(damage_mask)
     if union_area <= 0 or damage_area <= 0:
         return False
 
     ratio = damage_area / float(union_area)
-    if ratio < 0.002 or ratio > 0.22:
+    if ratio < min_damage_area_ratio or ratio > max_damage_area_ratio:
         return False
 
-    # The synthetic event must stay local and must not effectively cover the whole part group.
-    return ratio < 0.55 and _mask_intersects(damage_mask, union_mask)
+    outside = np.count_nonzero((damage_mask > 0) & (union_mask == 0))
+    return outside == 0
 
 
-def _clip_rgba_to_mask(layer: Image.Image, mask: Image.Image) -> Image.Image:
-    rgba = layer.convert("RGBA")
-    arr = np.array(rgba, dtype=np.uint8)
-    mask_np = np.array(mask, dtype=np.float32) / 255.0
-    arr[..., 3] = (arr[..., 3].astype(np.float32) * mask_np).astype(np.uint8)
-    return Image.fromarray(arr, "RGBA")
+def _blend_overlay(image: np.ndarray, overlay: np.ndarray, alpha: np.ndarray) -> np.ndarray:
+    alpha_f = np.clip(alpha.astype(np.float32) / 255.0, 0.0, 1.0)[..., None]
+    blended = image.astype(np.float32) * (1.0 - alpha_f) + overlay.astype(np.float32) * alpha_f
+    return np.clip(blended, 0, 255).astype(np.uint8)
 
 
-def _draw_curved_scratch(
-    size: Tuple[int, int],
-    local_mask: Image.Image,
-    rng: random.Random,
-    intensity: str,
-) -> Image.Image:
-    # Several close curved strokes with a pale core and soft dark rim read better than straight black lines.
-    overlay = Image.new("RGBA", size, (0, 0, 0, 0))
-    shadow = Image.new("RGBA", size, (0, 0, 0, 0))
-    draw_overlay = ImageDraw.Draw(overlay)
-    draw_shadow = ImageDraw.Draw(shadow)
-    bbox = local_mask.getbbox()
-    if bbox is None:
-        return overlay
+class ScratchRenderer:
+    def render(
+        self,
+        image: np.ndarray,
+        target_mask: np.ndarray,
+        rng: random.Random,
+        intensity: str,
+        min_damage_area_ratio: float,
+        max_damage_area_ratio: float,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        local_mask = _local_ellipse_mask(
+            target_mask, rng, intensity, min_damage_area_ratio, max_damage_area_ratio
+        )
+        if local_mask is None:
+            return image, np.zeros_like(target_mask)
 
-    x0, y0, x1, y1 = bbox
-    w = max(1, x1 - x0)
-    h = max(1, y1 - y0)
-    base_angle = rng.uniform(-0.8, 0.8)
-    length = rng.uniform(0.45, 0.85) * max(w, h)
-    cx = rng.uniform(x0 + w * 0.25, x1 - w * 0.25)
-    cy = rng.uniform(y0 + h * 0.25, y1 - h * 0.25)
-    dx = np.cos(base_angle) * length / 2.0
-    dy = np.sin(base_angle) * length / 2.0
-    nx = -np.sin(base_angle)
-    ny = np.cos(base_angle)
-    curve = rng.uniform(-0.22, 0.22) * length
-    stroke_count = rng.randint(2, 4 if intensity == "light" else 5)
+        alpha = np.zeros_like(target_mask, dtype=np.uint8)
+        shadow_alpha = np.zeros_like(target_mask, dtype=np.uint8)
+        bbox = _mask_bbox(local_mask)
+        if bbox is None:
+            return image, np.zeros_like(target_mask)
 
-    for stroke_idx in range(stroke_count):
-        offset = (stroke_idx - (stroke_count - 1) / 2.0) * rng.uniform(2.0, 4.5)
-        points: List[Tuple[float, float]] = []
-        steps = rng.randint(7, 11)
-        for step in range(steps):
-            t = step / float(steps - 1)
-            bend = np.sin(t * np.pi) * curve
-            jitter = rng.uniform(-1.2, 1.2)
-            x = cx - dx + 2.0 * dx * t + nx * (offset + bend + jitter)
-            y = cy - dy + 2.0 * dy * t + ny * (offset + bend + jitter)
-            points.append((x, y))
+        x0, y0, x1, y1 = bbox
+        w = max(1, x1 - x0)
+        h = max(1, y1 - y0)
+        if intensity == "heavy":
+            scratch_count = rng.randint(5, 10)
+            group_count = rng.randint(2, 4)
+        else:
+            scratch_count = rng.randint(1, 3 if intensity == "light" else 5)
+            group_count = 1
 
-        width = rng.randint(1, 2 if intensity == "light" else 3)
-        shadow_points = [(x + 1.0, y + 1.0) for x, y in points]
-        draw_shadow.line(shadow_points, fill=(15, 15, 15, 45), width=width + 2, joint="curve")
-        draw_overlay.line(points, fill=(230, 225, 210, 95), width=width, joint="curve")
-        if rng.random() < 0.65:
-            draw_overlay.line(points, fill=(255, 250, 230, 55), width=1, joint="curve")
+        for group_idx in range(group_count):
+            # Bezier-like sampled points produce mild curvature without a heavy geometry dependency.
+            base_angle = rng.uniform(-0.9, 0.9)
+            if intensity == "heavy" and group_idx % 2 == 1:
+                base_angle += rng.uniform(0.7, 1.4)
+            length_scale = rng.uniform(0.70, 1.15) if intensity == "heavy" else rng.uniform(0.45, 0.90)
+            length = length_scale * max(w, h)
+            cx = rng.uniform(x0 + w * 0.20, x1 - w * 0.20)
+            cy = rng.uniform(y0 + h * 0.20, y1 - h * 0.20)
+            parallel_count = rng.randint(2, 5) if intensity == "heavy" else 1
 
-    shadow = shadow.filter(ImageFilter.GaussianBlur(radius=1.2))
-    overlay = Image.alpha_composite(shadow, overlay.filter(ImageFilter.GaussianBlur(radius=0.45)))
-    return _clip_rgba_to_mask(overlay, local_mask)
+            for scratch_idx in range(max(scratch_count // group_count, 1)):
+                offset = (scratch_idx - parallel_count / 2.0) * rng.uniform(2.0, 5.5)
+                dx = np.cos(base_angle) * length / 2.0
+                dy = np.sin(base_angle) * length / 2.0
+                nx = -np.sin(base_angle)
+                ny = np.cos(base_angle)
+                curve = rng.uniform(-0.24, 0.24) * length
+                steps = rng.randint(8, 15)
+                pts: List[List[int]] = []
+                for step in range(steps):
+                    t = step / float(steps - 1)
+                    bend = np.sin(t * np.pi) * curve
+                    jitter = rng.uniform(-1.3, 1.3)
+                    x = cx - dx + 2.0 * dx * t + nx * (bend + jitter + offset)
+                    y = cy - dy + 2.0 * dy * t + ny * (bend + jitter + offset)
+                    pts.append([int(round(x)), int(round(y))])
+
+                points = np.array(pts, dtype=np.int32)
+                width = rng.randint(1, 3 if intensity == "heavy" else (2 if intensity == "light" else 3))
+                cv2.polylines(shadow_alpha, [points + np.array([1, 1])], False, 70 if intensity == "heavy" else 55, width + 2, cv2.LINE_AA)
+                cv2.polylines(alpha, [points], False, 130 if intensity == "heavy" else 115, width, cv2.LINE_AA)
+                if rng.random() < 0.75:
+                    cv2.polylines(alpha, [points], False, 170 if intensity == "heavy" else 155, 1, cv2.LINE_AA)
+
+        alpha = cv2.GaussianBlur(alpha, (0, 0), 0.55)
+        shadow_alpha = cv2.GaussianBlur(shadow_alpha, (0, 0), 1.2)
+        alpha = cv2.bitwise_and(alpha, local_mask)
+        shadow_alpha = cv2.bitwise_and(shadow_alpha, local_mask)
+        damage_mask = np.where((alpha > 4) | (shadow_alpha > 4), 255, 0).astype(np.uint8)
+        if not _passes_damage_mask_quality(damage_mask, target_mask, min_damage_area_ratio, max_damage_area_ratio):
+            return image, np.zeros_like(target_mask)
+
+        shadow_overlay = np.full_like(image, (18, 18, 18), dtype=np.uint8)
+        working = _blend_overlay(image, shadow_overlay, shadow_alpha)
+        highlight_overlay = np.full_like(image, (240, 235, 218), dtype=np.uint8)
+        working = _blend_overlay(working, highlight_overlay, alpha)
+        return working, damage_mask
 
 
-def _draw_soft_dent(
-    image: Image.Image,
-    local_mask: Image.Image,
-    rng: random.Random,
-    intensity: str,
-) -> Image.Image:
-    base = image.convert("RGB")
-    overlay = Image.new("RGBA", base.size, (0, 0, 0, 0))
-    draw = ImageDraw.Draw(overlay)
-    bbox = local_mask.getbbox()
-    if bbox is None:
-        return base
+class DentRenderer:
+    def render(
+        self,
+        image: np.ndarray,
+        target_mask: np.ndarray,
+        rng: random.Random,
+        intensity: str,
+        min_damage_area_ratio: float,
+        max_damage_area_ratio: float,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        local_mask = _local_ellipse_mask(
+            target_mask, rng, intensity, min_damage_area_ratio, max_damage_area_ratio
+        )
+        if local_mask is None:
+            return image, np.zeros_like(target_mask)
 
-    x0, y0, x1, y1 = bbox
-    w = x1 - x0
-    h = y1 - y0
-    shift_x = max(2, int(w * 0.12)) * rng.choice([-1, 1])
-    shift_y = max(1, int(h * 0.08)) * rng.choice([-1, 1])
-    alpha_shadow = 42 if intensity == "light" else 62
-    alpha_highlight = 28 if intensity == "light" else 42
+        bbox = _mask_bbox(local_mask)
+        if bbox is None:
+            return image, np.zeros_like(target_mask)
+        x0, y0, x1, y1 = bbox
+        w = max(1, x1 - x0)
+        h = max(1, y1 - y0)
+        shift_x = max(2, int(w * 0.12)) * rng.choice([-1, 1])
+        shift_y = max(1, int(h * 0.08)) * rng.choice([-1, 1])
 
-    shadow_box = (x0 + shift_x, y0 + shift_y, x1 + shift_x, y1 + shift_y)
-    highlight_box = (x0 - shift_x, y0 - shift_y, x1 - shift_x, y1 - shift_y)
-    draw.ellipse(shadow_box, fill=(20, 20, 22, alpha_shadow))
-    draw.ellipse(highlight_box, fill=(245, 240, 225, alpha_highlight))
-    draw.ellipse((x0, y0, x1, y1), outline=(25, 25, 25, 28), width=1)
-    overlay = overlay.filter(ImageFilter.GaussianBlur(radius=max(2.0, min(w, h) * 0.10)))
-    overlay = _clip_rgba_to_mask(overlay, local_mask)
-    return Image.alpha_composite(base.convert("RGBA"), overlay).convert("RGB")
+        shadow = np.zeros_like(target_mask, dtype=np.uint8)
+        highlight = np.zeros_like(target_mask, dtype=np.uint8)
+        angle = rng.uniform(0.0, 180.0)
+        center = ((x0 + x1) // 2, (y0 + y1) // 2)
+        axes = (max(3, w // 2), max(3, h // 2))
+        shadow_alpha = 105 if intensity == "heavy" else 70
+        highlight_alpha = 58 if intensity == "heavy" else 48
+        cv2.ellipse(shadow, (center[0] + shift_x, center[1] + shift_y), axes, angle, 0, 360, shadow_alpha, -1, cv2.LINE_AA)
+        cv2.ellipse(highlight, (center[0] - shift_x, center[1] - shift_y), axes, angle, 0, 360, highlight_alpha, -1, cv2.LINE_AA)
+        blur_sigma = max(2.0, min(w, h) * 0.11)
+        shadow = cv2.GaussianBlur(shadow, (0, 0), blur_sigma)
+        highlight = cv2.GaussianBlur(highlight, (0, 0), blur_sigma)
+        shadow = cv2.bitwise_and(shadow, local_mask)
+        highlight = cv2.bitwise_and(highlight, local_mask)
+        damage_mask = np.where((shadow > 3) | (highlight > 3), 255, 0).astype(np.uint8)
+        if not _passes_damage_mask_quality(damage_mask, target_mask, min_damage_area_ratio, max_damage_area_ratio):
+            return image, np.zeros_like(target_mask)
+
+        if intensity == "light":
+            shadow = (shadow.astype(np.float32) * 0.70).astype(np.uint8)
+            highlight = (highlight.astype(np.float32) * 0.70).astype(np.uint8)
+
+        working = _blend_overlay(image, np.full_like(image, (24, 24, 26), dtype=np.uint8), shadow)
+        working = _blend_overlay(working, np.full_like(image, (236, 232, 214), dtype=np.uint8), highlight)
+        return working, damage_mask
+
+
+class ScuffRenderer:
+    def render(
+        self,
+        image: np.ndarray,
+        target_mask: np.ndarray,
+        rng: random.Random,
+        intensity: str,
+        min_damage_area_ratio: float,
+        max_damage_area_ratio: float,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        local_mask = _local_ellipse_mask(
+            target_mask, rng, intensity, min_damage_area_ratio, max_damage_area_ratio
+        )
+        if local_mask is None:
+            return image, np.zeros_like(target_mask)
+
+        noise = np.zeros_like(target_mask, dtype=np.uint8)
+        bbox = _mask_bbox(local_mask)
+        if bbox is None:
+            return image, np.zeros_like(target_mask)
+        x0, y0, x1, y1 = bbox
+        patch = np.random.default_rng(rng.randrange(2**32)).normal(135, 55, (y1 - y0, x1 - x0))
+        patch = np.clip(patch, 0, 255).astype(np.uint8)
+        patch = cv2.GaussianBlur(patch, (0, 0), 1.6)
+        _, patch = cv2.threshold(patch, 118, 255, cv2.THRESH_BINARY)
+        noise[y0:y1, x0:x1] = patch
+        scuff_alpha = cv2.bitwise_and(noise, local_mask)
+        scuff_alpha = cv2.GaussianBlur(scuff_alpha, (0, 0), 1.2)
+        scuff_alpha = (scuff_alpha.astype(np.float32) * (0.34 if intensity == "heavy" else 0.22)).astype(np.uint8)
+        damage_mask = np.where(scuff_alpha > 5, 255, 0).astype(np.uint8)
+        if not _passes_damage_mask_quality(damage_mask, target_mask, min_damage_area_ratio, max_damage_area_ratio):
+            return image, np.zeros_like(target_mask)
+
+        dark_overlay = np.full_like(image, (28, 27, 25), dtype=np.uint8)
+        working = _blend_overlay(image, dark_overlay, scuff_alpha)
+
+        scrape_alpha = cv2.erode(scuff_alpha, np.ones((3, 3), dtype=np.uint8), iterations=1)
+        scrape_alpha = (scrape_alpha.astype(np.float32) * 0.45).astype(np.uint8)
+        scrape_overlay = np.full_like(image, (185, 180, 165), dtype=np.uint8)
+        working = _blend_overlay(working, scrape_overlay, scrape_alpha)
+        return working, damage_mask
+
+
+class PngOverlayRenderer:
+    def __init__(self, root_dir: str = OVERLAY_ROOT) -> None:
+        self.root_dir = root_dir
+
+    def _overlay_paths(self) -> List[str]:
+        paths: List[str] = []
+        for category in OVERLAY_CATEGORIES:
+            folder = os.path.join(self.root_dir, category)
+            if not os.path.isdir(folder):
+                continue
+            for name in os.listdir(folder):
+                if name.lower().endswith(".png"):
+                    paths.append(os.path.join(folder, name))
+        return paths
+
+    def render(
+        self,
+        image: np.ndarray,
+        target_mask: np.ndarray,
+        rng: random.Random,
+        intensity: str,
+        min_damage_area_ratio: float,
+        max_damage_area_ratio: float,
+    ) -> Tuple[np.ndarray, np.ndarray, Optional[str]]:
+        paths = self._overlay_paths()
+        if not paths:
+            return image, np.zeros_like(target_mask), None
+
+        bbox = _mask_bbox(target_mask)
+        if bbox is None:
+            return image, np.zeros_like(target_mask), None
+        x0, y0, x1, y1 = bbox
+        target_w = max(1, x1 - x0)
+        target_h = max(1, y1 - y0)
+
+        for _ in range(8):
+            path = rng.choice(paths)
+            rgba = cv2.imread(path, cv2.IMREAD_UNCHANGED)
+            if rgba is None or rgba.ndim != 3 or rgba.shape[2] != 4:
+                continue
+
+            overlay_rgb = cv2.cvtColor(rgba[..., :3], cv2.COLOR_BGR2RGB)
+            overlay_alpha = rgba[..., 3]
+            if np.count_nonzero(overlay_alpha > 0) == 0:
+                continue
+
+            scale_hi = 0.85 if intensity == "heavy" else 0.45
+            scale_lo = 0.28 if intensity == "heavy" else 0.12
+            scale = rng.uniform(scale_lo, scale_hi)
+            new_w = max(4, int(target_w * scale))
+            new_h = max(4, int(new_w * overlay_rgb.shape[0] / max(1, overlay_rgb.shape[1])))
+            if new_h > target_h * (1.15 if intensity == "heavy" else 0.75):
+                new_h = max(4, int(target_h * (1.15 if intensity == "heavy" else 0.75)))
+                new_w = max(4, int(new_h * overlay_rgb.shape[1] / max(1, overlay_rgb.shape[0])))
+
+            overlay_rgb = cv2.resize(overlay_rgb, (new_w, new_h), interpolation=cv2.INTER_AREA)
+            overlay_alpha = cv2.resize(overlay_alpha, (new_w, new_h), interpolation=cv2.INTER_AREA)
+            angle = rng.uniform(-35.0, 35.0)
+            center = (new_w / 2.0, new_h / 2.0)
+            matrix = cv2.getRotationMatrix2D(center, angle, 1.0)
+            overlay_rgb = cv2.warpAffine(overlay_rgb, matrix, (new_w, new_h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=(0, 0, 0))
+            overlay_alpha = cv2.warpAffine(overlay_alpha, matrix, (new_w, new_h), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_CONSTANT, borderValue=0)
+
+            contrast = rng.uniform(0.85, 1.20)
+            brightness = rng.uniform(-16.0, 16.0)
+            overlay_rgb = np.clip(overlay_rgb.astype(np.float32) * contrast + brightness, 0, 255).astype(np.uint8)
+
+            center_point = _random_point_in_mask(target_mask, rng)
+            if center_point is None:
+                continue
+            cx, cy = center_point
+            px0 = max(0, min(image.shape[1] - new_w, cx - new_w // 2))
+            py0 = max(0, min(image.shape[0] - new_h, cy - new_h // 2))
+            px1 = min(image.shape[1], px0 + new_w)
+            py1 = min(image.shape[0], py0 + new_h)
+            crop_w = px1 - px0
+            crop_h = py1 - py0
+            if crop_w <= 0 or crop_h <= 0:
+                continue
+
+            full_alpha = np.zeros_like(target_mask, dtype=np.uint8)
+            full_rgb = image.copy()
+            alpha_crop = overlay_alpha[:crop_h, :crop_w]
+            alpha_crop = cv2.GaussianBlur(alpha_crop, (0, 0), 1.0)
+            full_alpha[py0:py1, px0:px1] = alpha_crop
+            full_alpha = cv2.bitwise_and(full_alpha, target_mask)
+            damage_mask = np.where(full_alpha > 4, 255, 0).astype(np.uint8)
+            if not _passes_damage_mask_quality(damage_mask, target_mask, min_damage_area_ratio, max_damage_area_ratio):
+                continue
+
+            full_rgb[py0:py1, px0:px1] = overlay_rgb[:crop_h, :crop_w]
+            return _blend_overlay(image, full_rgb, full_alpha), damage_mask, os.path.basename(path)
+
+        return image, np.zeros_like(target_mask), None
 
 
 def _apply_damage(
-    image: Image.Image,
-    mask: Image.Image,
+    image: np.ndarray,
+    mask: np.ndarray,
     rng: random.Random,
     enable_scratches: bool,
     enable_dents: bool,
     intensity: str,
     scratch_probability: float,
     dent_probability: float,
-) -> Tuple[Image.Image, List[str]]:
+    use_png_overlays: bool,
+    overlay_probability: float,
+    min_damage_area_ratio: float,
+    max_damage_area_ratio: float,
+) -> Tuple[np.ndarray, List[str]]:
     damage_types: List[str] = []
     if not enable_scratches and not enable_dents:
         return image, damage_types
-
-    local_mask = _local_ellipse_mask(mask, rng, intensity)
-    if local_mask is None:
+    if _mask_area(mask) <= 0:
         return image, damage_types
 
-    before_mean = float(np.array(image.convert("L"), dtype=np.float32).mean())
-    working = image.convert("RGB")
+    min_ratio, max_ratio = _ratio_limits(intensity, min_damage_area_ratio, max_damage_area_ratio)
+    before_mean = float(cv2.cvtColor(image, cv2.COLOR_RGB2GRAY).mean())
+    working = image.copy()
 
     do_scratch = enable_scratches and rng.random() < scratch_probability
     do_dent = enable_dents and rng.random() < dent_probability
+    do_scuff = intensity == "heavy" and rng.random() < 0.65
+    do_overlay = use_png_overlays and rng.random() < overlay_probability
     if not do_scratch and not do_dent:
         if enable_scratches and (not enable_dents or rng.random() < 0.5):
             do_scratch = True
         elif enable_dents:
             do_dent = True
 
-    if do_dent:
-        working = _draw_soft_dent(working, local_mask, rng, intensity)
-        damage_types.append("dent")
-    if do_scratch:
-        scratch_layer = _draw_curved_scratch(working.size, local_mask, rng, intensity)
-        working = Image.alpha_composite(working.convert("RGBA"), scratch_layer).convert("RGB")
-        damage_types.append("scratch")
+    if do_overlay:
+        working, damage_mask, overlay_name = PngOverlayRenderer().render(
+            working, mask, rng, intensity, min_ratio, max_ratio
+        )
+        if overlay_name and _mask_area(damage_mask) > 0:
+            damage_types.append("overlay")
 
-    after_mean = float(np.array(working.convert("L"), dtype=np.float32).mean())
+    if do_dent:
+        working, damage_mask = DentRenderer().render(working, mask, rng, intensity, min_ratio, max_ratio)
+        if _mask_area(damage_mask) > 0:
+            damage_types.append("dent")
+    if do_scuff:
+        working, damage_mask = ScuffRenderer().render(working, mask, rng, intensity, min_ratio, max_ratio)
+        if _mask_area(damage_mask) > 0:
+            damage_types.append("scuff")
+    if do_scratch:
+        working, damage_mask = ScratchRenderer().render(working, mask, rng, intensity, min_ratio, max_ratio)
+        if _mask_area(damage_mask) > 0:
+            damage_types.append("scratch")
+
+    after_mean = float(cv2.cvtColor(working, cv2.COLOR_RGB2GRAY).mean())
     if before_mean - after_mean > 4.0:
         return image, []
 
@@ -410,6 +636,11 @@ def run_damage_synthesis(
     dent_probability: float = 0.45,
     multi_part_probability: float = 0.30,
     max_damaged_parts_per_event: int = 3,
+    use_png_overlays: bool = False,
+    overlay_probability: float = 0.25,
+    heavy_damage_probability: float = 0.0,
+    min_damage_area_ratio: float = 0.002,
+    max_damage_area_ratio: float = 0.35,
     image_id_filter: Optional[Sequence[int]] = None,
     seed: Optional[int] = None,
     max_images: Optional[int] = None,
@@ -442,14 +673,22 @@ def run_damage_synthesis(
         raise ValueError("At least one mask mode must be enabled")
     if not enable_scratches and not enable_dents:
         raise ValueError("At least one damage type must be enabled")
-    if damage_intensity not in {"light", "medium"}:
-        raise ValueError("Damage intensity must be light or medium")
+    if damage_intensity not in {"light", "medium", "heavy"}:
+        raise ValueError("Damage intensity must be light, medium or heavy")
     if not 0.0 <= scratch_probability <= 1.0:
         raise ValueError("Scratch probability must be between 0 and 1")
     if not 0.0 <= dent_probability <= 1.0:
         raise ValueError("Dent probability must be between 0 and 1")
     if not 0.0 <= multi_part_probability <= 1.0:
         raise ValueError("Multi-part probability must be between 0 and 1")
+    if not 0.0 <= overlay_probability <= 1.0:
+        raise ValueError("Overlay probability must be between 0 and 1")
+    if not 0.0 <= heavy_damage_probability <= 1.0:
+        raise ValueError("Heavy damage probability must be between 0 and 1")
+    if not 0.0 <= min_damage_area_ratio <= 1.0 or not 0.0 <= max_damage_area_ratio <= 1.0:
+        raise ValueError("Damage area ratios must be between 0 and 1")
+    if min_damage_area_ratio >= max_damage_area_ratio:
+        raise ValueError("Min damage area ratio must be < max damage area ratio")
     if max_damaged_parts_per_event < 1:
         raise ValueError("Max damaged parts per event must be >= 1")
 
@@ -485,34 +724,49 @@ def run_damage_synthesis(
 
                 local_path = os.path.join(tmp_dir, f"{image_info.id}_{image_info.name}")
                 api.image.download_path(image_info.id, local_path)
-                base_image = Image.open(local_path).convert("RGB")
+                base_image = np.array(Image.open(local_path).convert("RGB"), dtype=np.uint8)
+                image_size = (base_image.shape[1], base_image.shape[0])
 
                 for result_idx in range(n_results):
                     working_image = base_image.copy()
                     new_labels = list(ann.labels)
-                    label_masks = {id(label): _label_mask(label, working_image.size) for label in labels}
+                    label_masks = {id(label): _label_mask(label, image_size) for label in labels}
                     current_damage = rng.randint(damage_count_min, damage_count_max)
                     current_damage = min(current_damage, len(labels))
                     generated_damage_types: List[str] = []
 
                     for _ in range(current_damage):
+                        event_intensity = (
+                            "heavy"
+                            if damage_intensity == "heavy" or rng.random() < heavy_damage_probability
+                            else damage_intensity
+                        )
+                        event_multi_part_probability = multi_part_probability
+                        event_max_parts = max_damaged_parts_per_event
+                        if event_intensity == "heavy":
+                            event_multi_part_probability = max(event_multi_part_probability, 0.75)
+                            event_max_parts = max(event_max_parts, 3)
                         targets = _select_damage_group(
                             labels,
                             label_masks,
                             rng,
-                            multi_part_probability if prefer_adjacent else 0.0,
-                            max_damaged_parts_per_event,
+                            event_multi_part_probability if prefer_adjacent else 0.0,
+                            event_max_parts,
                         )
-                        union_mask = _union_masks([label_masks[id(target)] for target in targets], working_image.size)
+                        union_mask = _union_masks([label_masks[id(target)] for target in targets], image_size)
                         next_image, event_types = _apply_damage(
                             working_image,
                             union_mask,
                             rng,
                             enable_scratches=enable_scratches,
                             enable_dents=enable_dents,
-                            intensity=damage_intensity,
+                            intensity=event_intensity,
                             scratch_probability=scratch_probability,
                             dent_probability=dent_probability,
+                            use_png_overlays=use_png_overlays,
+                            overlay_probability=overlay_probability,
+                            min_damage_area_ratio=min_damage_area_ratio,
+                            max_damage_area_ratio=max_damage_area_ratio,
                         )
                         if event_types:
                             working_image = next_image
@@ -527,7 +781,7 @@ def run_damage_synthesis(
                         ext = ".png"
                     new_name = f"{stem}_dmg_{result_idx + 1}{ext}"
                     out_path = os.path.join(tmp_dir, new_name)
-                    working_image.save(out_path)
+                    Image.fromarray(working_image).save(out_path)
 
                     new_ann = sly.Annotation(
                         img_size=ann.img_size,
